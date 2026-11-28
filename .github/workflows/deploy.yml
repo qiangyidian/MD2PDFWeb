@@ -1,0 +1,102 @@
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: md2pdf-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Deploy to production server via SSH
+        uses: appleboy/ssh-action@v1
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USER || 'root' }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          command_timeout: 15m
+          script: |
+            set -Eeuo pipefail
+            exec 9>/var/lock/md2pdf-deploy.lock
+            flock -w 600 9
+
+            prune_releases() {
+              local keep="$1" pattern="$2" dir
+              find /var/www -maxdepth 1 -mindepth 1 -name "$pattern" -printf '%T@ %p\n' 2>/dev/null \
+                | sort -rn | tail -n +$((keep + 1)) | cut -d' ' -f2- \
+                | while IFS= read -r dir; do echo "    removing $dir"; rm -rf -- "$dir"; done
+            }
+            prune_releases 2 'md2pdf-old-[0-9]*'    || true
+            prune_releases 1 'md2pdf-failed-[0-9]*' || true
+
+            web_switched=0
+            rollback_dir="/var/www/md2pdf-old-${{ github.run_id }}-${{ github.run_attempt }}"
+            failed_dir="/var/www/md2pdf-failed-${{ github.run_id }}-${{ github.run_attempt }}"
+
+            on_failure() {
+              status=$?
+              trap - ERR
+              set +e
+              echo "== 部署失败：服务状态与日志 =="
+              systemctl status md2pdf-backend nginx --no-pager || true
+              journalctl -u md2pdf-backend --since '-10 min' --no-pager -n 80 || true
+              if [ "$web_switched" = 1 ] && [ -d "$rollback_dir" ]; then
+                mv /var/www/md2pdf "$failed_dir"
+                mv "$rollback_dir" /var/www/md2pdf
+                echo "前端已回滚至 $rollback_dir"
+              fi
+              exit "$status"
+            }
+            trap on_failure ERR
+
+            cd /root/MD2PDFWeb
+            deploy_sha='${{ github.sha }}'
+            git fetch origin "$deploy_sha"
+            git reset --hard "$deploy_sha"
+            test "$(git rev-parse HEAD)" = "$deploy_sha"
+            echo "部署版本: $deploy_sha"
+
+            echo "== 安装后端依赖 =="
+            (cd /root/MD2PDFWeb/server && npm ci --no-audit --no-fund)
+
+            echo "== 构建前端 =="
+            (cd /root/MD2PDFWeb/web && npm ci --no-audit --no-fund && npm run build)
+
+            echo "== 重启后端并等待健康检查 =="
+            systemctl restart md2pdf-backend
+            healthy=0
+            for i in $(seq 1 20); do
+              if curl --fail --silent --noproxy '*' --max-time 5 http://127.0.0.1:8002/api/health | grep -q '"ok":true'; then
+                healthy=1
+                break
+              fi
+              sleep 2
+            done
+            test "$healthy" = 1 || { echo "后端健康检查失败"; exit 1; }
+            echo "后端健康检查通过 ✓"
+
+            echo "== 原子切换前端 =="
+            if [ -d /var/www/md2pdf ]; then
+              mv /var/www/md2pdf "$rollback_dir"
+            fi
+            web_switched=1
+            cp -a /root/MD2PDFWeb/web/dist /var/www/md2pdf
+            chmod -R a+rX /var/www/md2pdf
+
+            echo "== 验证 https://md2pdf.qiangi.top =="
+            curl --fail --silent --show-error --noproxy '*' \
+              --resolve md2pdf.qiangi.top:443:127.0.0.1 \
+              --max-time 5 https://md2pdf.qiangi.top/ | grep -q '<title>'
+            curl --fail --silent --show-error --noproxy '*' \
+              --resolve md2pdf.qiangi.top:443:127.0.0.1 \
+              --max-time 5 https://md2pdf.qiangi.top/api/health | grep -q '"ok":true'
+            echo "== 部署成功 (${deploy_sha:0:7}) ✓ =="
